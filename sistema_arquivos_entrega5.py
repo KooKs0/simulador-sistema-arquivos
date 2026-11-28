@@ -113,7 +113,11 @@ class Mutex:
 
 class EscalonadorCPU:
 
-    def __init__(self, memoria, quantum=2):
+    def __init__(self, memoria, quantum=2, sistema=None):
+        self.sistema = sistema
+        self.intervalo_relatorio = 5
+        self.eventos_mutex = {}
+        self.cursor_thread = {}
         self.memoria = memoria
         self.quantum = quantum
 
@@ -430,6 +434,11 @@ class EscalonadorCPU:
                 == evento.instante
             ):
                 evento.executada = True
+                if self.sistema is not None and ("disk" in evento.nome.lower() or evento.nome == "random_io"):
+                    raid = self.sistema.raid
+                    disco = next(i for i in range(raid.quantidade_discos) if i != raid.disco_com_falha)
+                    self.sistema.escalonador.adicionar(disco, processo.pid % raid.quantidade_faixas, "syscall simulada: " + evento.nome)
+                    self.sistema.escalonador.executar_fila()
 
                 processo.desbloqueio = (
                     self.tempo + evento.duracao
@@ -489,6 +498,51 @@ class EscalonadorCPU:
             elif processo.estado == BLOQUEADO:
                 processo.bloqueado += 1
 
+    def agendar_mutex(self, processo, thread, mutex, instante, acao):
+        p = self.obter_processo(processo)
+        self.obter_thread_mutex(processo, thread, mutex)
+        if acao not in ("lock", "unlock") or not 0 <= instante < p.burst or instante < p.executado or p.estado == CONCLUIDO:
+            raise ErroProcesso("Evento invalido ou instante ja ultrapassado.")
+        chave = (processo, thread)
+        eventos = self.eventos_mutex.setdefault(chave, [])
+        eventos.append((instante, acao, mutex))
+        eventos.sort(key=lambda e: e[0])
+
+    def escolher_thread(self, p):
+        threads = [t for t in self.threads.values() if t.processo == p.nome]
+        if not threads:
+            return True
+        inicio = self.cursor_thread.get(p.nome, 0)
+        for i in range(len(threads)):
+            idx = (inicio + i) % len(threads)
+            t = threads[idx]
+            if t.estado != PRONTO:
+                continue
+            eventos = self.eventos_mutex.get((p.nome, t.nome), [])
+            while eventos and eventos[0][0] <= p.executado:
+                _, acao, mutex = eventos.pop(0)
+                if acao == "lock":
+                    self.adquirir_mutex(p.nome, t.nome, mutex)
+                else:
+                    self.liberar_mutex(p.nome, t.nome, mutex)
+                if t.estado == BLOQUEADO:
+                    break
+            if t.estado == PRONTO:
+                self.cursor_thread[p.nome] = (idx + 1) % len(threads)
+                print(f"Thread em execucao: {t.nome}")
+                return True
+        p.motivo_bloqueio = "MUTEX"
+        self.mudar_estado(p, BLOQUEADO)
+        self.atual = None
+        self.quantum_usado = 0
+        return False
+
+    def relatorio_periodico(self):
+        if self.intervalo_relatorio and self.tempo % self.intervalo_relatorio == 0:
+            print("\n[RELATORIO PERIODICO DE FRAGMENTACAO]")
+            print(self.memoria.mapa_reservado())
+            print(self.memoria.fragmentacao_interna())
+
     def passo(self):
         self.verificar_desbloqueios()
 
@@ -510,6 +564,8 @@ class EscalonadorCPU:
 
         if self.atual is None:
             self.selecionar()
+        while self.atual is not None and not self.escolher_thread(self.atual):
+            self.selecionar()
 
         inicio = self.tempo
 
@@ -529,6 +585,7 @@ class EscalonadorCPU:
             )
 
             self.verificar_desbloqueios()
+            self.relatorio_periodico()
             return
 
         processo = self.atual
@@ -574,6 +631,7 @@ class EscalonadorCPU:
             self.quantum_usado = 0
 
         self.verificar_desbloqueios()
+        self.relatorio_periodico()
 
     def existem_pendentes(self):
         return any(
@@ -841,6 +899,10 @@ class EscalonadorCPU:
             ):
                 mutex.proprietario = chave
                 thread.estado = PRONTO
+                pai = self.processos[thread.processo]
+                if pai.estado == BLOQUEADO and pai.motivo_bloqueio == "MUTEX":
+                    pai.motivo_bloqueio = ""
+                    self.enfileirar(pai)
                 thread.mutex_aguardado = ""
 
                 print(
@@ -1045,6 +1107,10 @@ mutex_lock --process NOME --thread T1 --mutex Buffer
 mutex_unlock --process NOME --thread T1 --mutex Buffer
 mutex_status
 
+mutex_event --process NOME --thread T1 --mutex Buffer --at 0ms --action lock
+fragmentation_interval --every 5ms
+ram_config --frames 3
+reset_cpu
 cpu_help
 
 Os comandos das entregas anteriores continuam disponiveis.
@@ -1081,6 +1147,25 @@ def executar_quinta(sistema, memoria, cpu, linha):
             return True
 
         comando = args[0].lower()
+
+        if comando in ("mutex_event", "fragmentation_interval", "reset_cpu", "ram_config"):
+            sistema.exigir_root()
+            if comando == "mutex_event":
+                cpu.agendar_mutex(opcao(args, "--process", obrigatoria=True), opcao(args, "--thread", obrigatoria=True), opcao(args, "--mutex", obrigatoria=True), tempo_ms(opcao(args, "--at", obrigatoria=True)), opcao(args, "--action", obrigatoria=True))
+                print("Evento agendado.")
+            elif comando == "fragmentation_interval":
+                cpu.intervalo_relatorio = tempo_ms(opcao(args, "--every", obrigatoria=True))
+            else:
+                if cpu.existem_pendentes() or memoria.processos:
+                    raise ErroProcesso("Conclua ou libere todos os processos antes de reiniciar.")
+                n = int(opcao(args, "--frames", str(memoria.total_molduras)))
+                if not 1 <= n <= 65536:
+                    raise ErroProcesso("Quantidade de molduras invalida.")
+                nova = GerenciadorMemoria(ram_total=memoria.reservado+n*PAGINA, reservado=memoria.reservado, nucleo=memoria.nucleo, algoritmo=memoria.algoritmo)
+                memoria.__dict__.update(nova.__dict__)
+                cpu.__init__(memoria, quantum=cpu.quantum, sistema=sistema)
+                print("Simulacao de CPU e RAM reiniciada; arquivos preservados.")
+            return True
 
         if comando == "cpu_help":
             print(AJUDA_CPU)
@@ -1292,7 +1377,7 @@ def iniciar():
 
     cpu = EscalonadorCPU(
         memoria,
-        quantum=2
+        quantum=2, sistema=sistema
     )
 
     print("=" * 55)
