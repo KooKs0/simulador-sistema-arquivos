@@ -112,6 +112,7 @@ class GerenciadorMemoria:
                 "A area dinamica precisa ser multipla de 4 KB."
             )
 
+        self.operacoes_relatorio = 0
         self.ram_total = ram_total
         self.reservado = reservado
         self.nucleo = nucleo
@@ -287,7 +288,7 @@ class GerenciadorMemoria:
         processo = self.obter(nome)
 
         if processo.tipo == "normal":
-            for numero, entrada in processo.paginas.items():
+            for numero, entrada in list(processo.paginas.items())[:12]:
                 if entrada.presente:
                     moldura = entrada.moldura
                     self.molduras[moldura] = None
@@ -646,10 +647,10 @@ class GerenciadorMemoria:
             linhas.append(
                 f"{processo.nome}: "
                 f"{quantidade} paginas, "
-                f"{desperdicio} bytes desperdicados"
+                f"{desperdicio} bytes desperdicados (ate 12 paginas exibidas)"
             )
 
-            for numero in range(quantidade):
+            for numero in range(min(quantidade, 12)):
                 usados = min(
                     PAGINA,
                     max(
@@ -701,10 +702,10 @@ class GerenciadorMemoria:
                 continue
 
             linhas.append(
-                f"{processo.nome} (PID {processo.pid})"
+                f"{processo.nome} (PID {processo.pid}) - {len(processo.paginas)} paginas (ate 12 exibidas)"
             )
 
-            for numero, entrada in processo.paginas.items():
+            for numero, entrada in list(processo.paginas.items())[:12]:
                 if entrada.presente:
                     estado = (
                         f"RAM - moldura {entrada.moldura}"
@@ -795,6 +796,7 @@ def opcao(argumentos, nome, obrigatoria=True):
 
 
 def executar_quarta(sistema, memoria, linha):
+    comando = ""
     try:
         args = shlex.split(linha)
 
@@ -934,6 +936,12 @@ def executar_quarta(sistema, memoria, linha):
             f"Erro durante a operacao: {erro}"
         )
 
+    if comando in {"create_process", "terminate_process", "memory_compact", "translate_address", "execute_step"}:
+        memoria.operacoes_relatorio = getattr(memoria, "operacoes_relatorio", 0) + 1
+        if memoria.operacoes_relatorio % 5 == 0:
+            print("[RELATORIO PERIODICO - 5 OPERACOES]")
+            print(memoria.mapa_reservado())
+            print(memoria.fragmentacao_interna())
     return True
 
 
